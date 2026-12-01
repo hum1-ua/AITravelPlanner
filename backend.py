@@ -49,29 +49,7 @@ if not GROQ_API_KEY:
     raise ValueError("GROQ_API_KEY is missing. Please add it to your .env file.")
 
 
-# =========================
-# LLM
-# =========================
-
-llm = ChatGroq(
-    model="openai/gpt-oss-120b",
-    api_key=GROQ_API_KEY
-)
-
-
-# =========================
-# State
-# =========================
-
-class TravelState(TypedDict):
-    messages: Annotated[list[AnyMessage], operator.add]
-    user_query: str
-    flight_results: str
-    hotel_results: str
-    itinerary: str
-    llm_calls: Annotated[int, operator.add]
-    weather_results: str
-
+# Utility functions
 
 def _limit_prompt_text(value: object, max_chars: int = 1000) -> str:
     text = str(value)
@@ -102,24 +80,34 @@ def _aviation_tool_error(result) -> str | None:
 
     return None
 
+# =========================
+# LLM
+# =========================
+
+llm = ChatGroq(
+    model="openai/gpt-oss-120b",
+    api_key=GROQ_API_KEY
+)
+
+
+# =========================
+# State
+# =========================
+
+class TravelState(TypedDict):
+    messages: Annotated[list[AnyMessage], operator.add]
+    user_query: str
+    flight_results: str
+    hotel_results: str
+    itinerary: str
+    llm_calls: Annotated[int, operator.add]
+    weather_results: str
+
+
 
 # =========================
 # Flight Agent
 # =========================
-
-# def flight_agent(state: TravelState):
-#     query = state["user_query"]
-#     flight_data = search_flights(query)
-
-#     return {
-#         "flight_results": flight_data,
-#         "messages": [
-#             AIMessage(content="Flight results fetched.")
-#         ],
-#         "llm_calls": 1
-#     }
-
-
 
 
 # Flight Tool Router Prompt
@@ -147,8 +135,6 @@ Generate:
 
 Return concise travel guidance.
 """
-
-
 
 
 # Flight Agent
@@ -213,8 +199,6 @@ async def flight_agent(state: TravelState):
         ],
         "llm_calls": 1
     }
-
-
 
 
 
