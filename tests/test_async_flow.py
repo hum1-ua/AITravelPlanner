@@ -89,6 +89,37 @@ class AsyncFlowTests(unittest.TestCase):
 
         asyncio.run(run_test())
 
+    def test_postgres_checkpointer_uses_async_api(self):
+        async def run_test():
+            connection = AsyncMock()
+            connect = AsyncMock(return_value=connection)
+            with (
+                patch.object(
+                    backend.psycopg.AsyncConnection,
+                    "connect",
+                    new=connect
+                ),
+                patch.object(
+                    backend.AsyncPostgresSaver,
+                    "setup",
+                    new_callable=AsyncMock
+                ) as setup,
+            ):
+                try:
+                    await backend.initialize_travel_graph()
+
+                    connect.assert_awaited_once()
+                    setup.assert_awaited_once()
+                    self.assertIs(
+                        backend.travel_graph.checkpointer.conn,
+                        connection
+                    )
+                finally:
+                    await backend.close_travel_graph()
+                    backend.travel_graph = backend.graph.compile()
+
+        asyncio.run(run_test())
+
 
 if __name__ == "__main__":
     unittest.main()

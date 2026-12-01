@@ -16,7 +16,7 @@ import psycopg
 from psycopg.rows import dict_row
 
 from langgraph.graph import StateGraph, START, END
-from langgraph.checkpoint.postgres import PostgresSaver
+from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from langchain_core.messages import (
     AnyMessage,
     HumanMessage,
@@ -375,22 +375,34 @@ graph.add_edge("final_agent", END)
 # =========================
 # PostgreSQL Checkpointer
 # =========================
-DATABASE_URL = get_database_url()
+_conn: psycopg.AsyncConnection | None = None
+travel_graph = graph.compile()
 
-try:
-    _conn = psycopg.connect(
-        DATABASE_URL,
-        autocommit=True,
-        row_factory=dict_row,
-        connect_timeout=5
-    )
-    checkpointer = PostgresSaver(_conn)
-    checkpointer.setup()
-except Exception as e:
-    print(f"WARNING: PostgreSQL checkpointer unavailable: {e}")
-    checkpointer = None
 
-travel_graph = graph.compile(checkpointer=checkpointer)
+async def initialize_travel_graph():
+    global _conn, travel_graph
+
+    try:
+        _conn = await psycopg.AsyncConnection.connect(
+            get_database_url(),
+            autocommit=True,
+            row_factory=dict_row,
+            connect_timeout=5
+        )
+        checkpointer = AsyncPostgresSaver(_conn)
+        await checkpointer.setup()
+        travel_graph = graph.compile(checkpointer=checkpointer)
+    except Exception as e:
+        print(f"WARNING: PostgreSQL checkpointer unavailable: {e}")
+        travel_graph = graph.compile()
+
+
+async def close_travel_graph():
+    global _conn
+
+    if _conn is not None:
+        await _conn.close()
+        _conn = None
 
 
 

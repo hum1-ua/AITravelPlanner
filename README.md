@@ -92,7 +92,7 @@ uvicorn app:app --reload --host 127.0.0.1 --port 8000
 
 Open [http://127.0.0.1:8000](http://127.0.0.1:8000) in your browser. You can also start the app with `python app.py`.
 
-The backend connects to PostgreSQL during import, so the database and required environment variables must be configured before starting the app. MCP processes are started when their tools are requested.
+The backend initializes the asynchronous PostgreSQL checkpointer during application startup, so the database and required environment variables must be configured before starting the app. MCP processes are started when their tools are requested.
 
 ## API
 
