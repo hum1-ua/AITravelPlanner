@@ -11,22 +11,36 @@ mcp = FastMCP("Weather MCP Server")
 OPENWEATHER_API_KEY = os.getenv("OPENWEATHER_API_KEY")
 
 
+def _fetch(endpoint: str, city: str):
+    """Call OpenWeather. Return (data, None) or (None, error_dict)."""
+    try:
+        response = requests.get(
+            f"https://api.openweathermap.org/data/2.5/{endpoint}",
+            params={
+                "q": city,
+                "appid": OPENWEATHER_API_KEY,
+                "units": "metric"
+            },
+            timeout=15
+        )
+        data = response.json()
+    except (requests.RequestException, ValueError) as error:
+        # Do not return str(error): it can contain the URL with the API key.
+        return None, {"error": f"Weather request failed ({type(error).__name__})."}
+
+    if response.status_code != 200:
+        return None, {"error": data.get("message", "Weather request failed.")}
+
+    return data, None
+
+
 @mcp.tool()
 def get_current_weather(city: str):
 
-    response = requests.get(
-        "https://api.openweathermap.org/data/2.5/weather",
-        params={
-            "q": city,
-            "appid": OPENWEATHER_API_KEY,
-            "units": "metric"
-        }
-    )
+    data, error = _fetch("weather", city)
 
-    data = response.json()
-
-    if response.status_code != 200:
-        return data
+    if error:
+        return error
 
     return {
         "city": data["name"],
@@ -42,35 +56,20 @@ def get_current_weather(city: str):
 @mcp.tool()
 def get_forecast(city: str):
 
-    url = (
-        "https://api.openweathermap.org/data/2.5/forecast"
-    )
+    data, error = _fetch("forecast", city)
 
-    params = {
-        "q": city,
-        "appid": OPENWEATHER_API_KEY,
-        "units": "metric"
-    }
-
-    response = requests.get(
-        url,
-        params=params
-    )
-
-    data = response.json()
-
-    forecast = []
+    if error:
+        return error
 
     # Return first 5 forecast entries
-    for item in data["list"][:5]:
-
-        forecast.append(
-            {
-                "datetime": item["dt_txt"],
-                "temperature": item["main"]["temp"],
-                "weather": item["weather"][0]["description"]
-            }
-        )
+    forecast = [
+        {
+            "datetime": item["dt_txt"],
+            "temperature": item["main"]["temp"],
+            "weather": item["weather"][0]["description"]
+        }
+        for item in data["list"][:5]
+    ]
 
     return {
         "city": city,

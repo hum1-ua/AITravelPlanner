@@ -286,6 +286,10 @@ textarea::placeholder {
     margin-bottom: 20px;
 }
 
+.exporting .pdf-title {
+    display: block;
+}
+
 .result-box {
     background: #ffffff;
     color: #1f2937;

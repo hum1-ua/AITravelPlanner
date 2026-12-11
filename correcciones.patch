@@ -1,0 +1,583 @@
+diff --git a/.dockerignore b/.dockerignore
+index 1474d5e..c7545d4 100644
+--- a/.dockerignore
++++ b/.dockerignore
+@@ -111,3 +111,8 @@ pip-log.txt
+ .python-version
+ .scrapy
+ .webassets-cache
++
++# Secrets and repository data
++.env
++.env.*
++.git
+diff --git a/Dockerfile b/Dockerfile
+index 33600eb..c65df22 100644
+--- a/Dockerfile
++++ b/Dockerfile
+@@ -15,6 +15,8 @@ COPY requirements.txt .
+ 
+ RUN pip install --no-cache-dir --upgrade pip
+ RUN pip install --no-cache-dir -r requirements.txt
++# uvx launches the AviationStack MCP server
++RUN pip install --no-cache-dir uv
+ 
+ COPY . .
+ 
+diff --git a/app.py b/app.py
+index bd08ad9..43670a3 100644
+--- a/app.py
++++ b/app.py
+@@ -85,6 +85,7 @@ async def travel_planner(request_data: TravelRequest):
+                 "answer": result["answer"],
+                 "flight_results": result["flight_results"],
+                 "hotel_results": result["hotel_results"],
++                "weather_results": result.get("weather_results", ""),
+                 "itinerary": result["itinerary"],
+                 "llm_calls": result["llm_calls"],
+             }
+@@ -98,7 +99,7 @@ async def travel_planner(request_data: TravelRequest):
+             status_code=500,
+             content={
+                 "success": False,
+-                "error": str(e)
++                "error": "Could not generate the travel plan. Please try again."
+             }
+         )
+ 
+diff --git a/backend.py b/backend.py
+index c993c69..22a4b8b 100644
+--- a/backend.py
++++ b/backend.py
+@@ -12,8 +12,9 @@ import operator
+ import uuid
+ import asyncio
+ import json
+-import psycopg
++import logging
+ from psycopg.rows import dict_row
++from psycopg_pool import AsyncConnectionPool
+ 
+ from langgraph.graph import StateGraph, START, END
+ from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
+@@ -29,6 +30,9 @@ from langchain_groq import ChatGroq
+ from mcp_client import tavily_mcp_search, aviation_mcp_call, extract_destination, forecast_mcp_search, weather_mcp_search
+ 
+ 
++logger = logging.getLogger(__name__)
++
++
+ def get_database_url():
+     database_url = os.getenv("DATABASE_URL")
+ 
+@@ -58,6 +62,24 @@ def _limit_prompt_text(value: object, max_chars: int = 1000) -> str:
+     return text
+ 
+ 
++def _content_to_text(result: object) -> str:
++    """Return the plain text of an MCP tool result (a list of content blocks)."""
++    if isinstance(result, list):
++        return "\n".join(
++            str(item.get("text", item)) if isinstance(item, dict) else str(item)
++            for item in result
++        )
++    return str(result)
++
++
++def _add_llm_calls(current: int, update: int | None) -> int:
++    # None starts a new request: the counter must not carry over
++    # from earlier requests saved in the same thread.
++    if update is None:
++        return 0
++    return current + update
++
++
+ def _aviation_tool_error(result) -> str | None:
+     if not isinstance(result, list):
+         return None
+@@ -86,7 +108,9 @@ def _aviation_tool_error(result) -> str | None:
+ 
+ llm = ChatGroq(
+     model="openai/gpt-oss-120b",
+-    api_key=GROQ_API_KEY
++    api_key=GROQ_API_KEY,
++    # Reasoning tokens use up max_tokens and can leave the answer cut or empty.
++    reasoning_effort="low"
+ )
+ 
+ 
+@@ -100,7 +124,7 @@ class TravelState(TypedDict):
+     flight_results: str
+     hotel_results: str
+     itinerary: str
+-    llm_calls: Annotated[int, operator.add]
++    llm_calls: Annotated[int, _add_llm_calls]
+     weather_results: str
+ 
+ 
+@@ -140,6 +164,7 @@ Return concise travel guidance.
+ # Flight Agent
+ async def flight_agent(state: TravelState):
+     query = state["user_query"]
++    llm_calls = 0
+ 
+     try:
+         airports, airlines = await asyncio.gather(
+@@ -185,10 +210,11 @@ async def flight_agent(state: TravelState):
+             ], max_tokens=512)
+ 
+             flight_data = response.content
++            llm_calls = 1
+ 
+-    except Exception as e:
+-
+-        flight_data = f"Flight information unavailable: {str(e)}"
++    except Exception:
++        logger.exception("Flight agent failed")
++        flight_data = "Flight information unavailable."
+ 
+     return {
+         "flight_results": flight_data,
+@@ -197,7 +223,7 @@ async def flight_agent(state: TravelState):
+                 content="Flight recommendations generated"
+             )
+         ],
+-        "llm_calls": 1
++        "llm_calls": llm_calls
+     }
+ 
+ 
+@@ -209,16 +235,17 @@ async def flight_agent(state: TravelState):
+ async def hotel_agent(state: TravelState):
+     query = f"Best hotels for {state['user_query']}"
+     try:
+-        hotel_results = await tavily_mcp_search(query)
+-    except Exception as e:
+-        hotel_results = f"Hotel information unavailable: {str(e)}"
++        hotel_results = _content_to_text(await tavily_mcp_search(query))
++    except Exception:
++        # The exception text can include the Tavily URL, which carries the API key.
++        logger.exception("Hotel agent failed")
++        hotel_results = "Hotel information unavailable."
+ 
+     return {
+         "hotel_results": hotel_results,
+         "messages": [
+             AIMessage(content="Hotel information fetched.")
+-        ],
+-        "llm_calls": 1
++        ]
+     }
+ 
+ 
+@@ -229,35 +256,39 @@ async def hotel_agent(state: TravelState):
+ # =========================
+ 
+ async def weather_agent(state: TravelState):
+-    city = await extract_destination(state["user_query"])
++    llm_calls = 0
+ 
+     try:
++        city = await extract_destination(state["user_query"])
++        llm_calls = 1
++
+         weather_data, forecast_data = await asyncio.gather(
+             weather_mcp_search(city),
+             forecast_mcp_search(city),
+             return_exceptions=True
+         )
++
+         if isinstance(weather_data, Exception):
+-            weather_data = f"Unavailable: {weather_data}"
++            logger.warning("Current weather failed: %s", weather_data)
++            weather_data = "Unavailable"
+         if isinstance(forecast_data, Exception):
+-            forecast_data = f"Unavailable: {forecast_data}"
+-    except Exception as e:
+-        weather_data = f"Unavailable: {e}"
+-        forecast_data = f"Unavailable: {e}"
++            logger.warning("Forecast failed: %s", forecast_data)
++            forecast_data = "Unavailable"
++    except Exception:
++        logger.exception("Weather agent failed")
++        weather_data = forecast_data = "Unavailable"
+ 
+     return {
+-        "weather_results": f"""
+-        Current Weather:
+-        {weather_data}
+-
+-        Forecast:
+-        {forecast_data}
+-        """,
++        "weather_results": (
++            f"Current Weather:\n{_content_to_text(weather_data)}\n\n"
++            f"Forecast:\n{_content_to_text(forecast_data)}"
++        ),
+         "messages": [
+             AIMessage(
+                 content="Weather information fetched"
+             )
+-        ]
++        ],
++        "llm_calls": llm_calls
+     }
+ 
+ 
+@@ -319,7 +350,7 @@ Weather:
+ {_limit_prompt_text(state['weather_results'])}
+ 
+ Itinerary:
+-{_limit_prompt_text(state['itinerary'])}
++{_limit_prompt_text(state['itinerary'], 3500)}
+ 
+ Format the final answer beautifully using these sections:
+ 
+@@ -342,7 +373,10 @@ Important:
+     response = await llm.ainvoke([
+         SystemMessage(content="You are a professional AI travel booking assistant."),
+         HumanMessage(content=final_prompt)
+-    ], max_tokens=1024)
++    ], max_tokens=1800)
++
++    if not response.content.strip():
++        response = AIMessage(content=state["itinerary"])
+ 
+     return {
+         "messages": [response],
+@@ -375,34 +409,44 @@ graph.add_edge("final_agent", END)
+ # =========================
+ # PostgreSQL Checkpointer
+ # =========================
+-_conn: psycopg.AsyncConnection | None = None
++_pool: AsyncConnectionPool | None = None
+ travel_graph = graph.compile()
+ 
+ 
+ async def initialize_travel_graph():
+-    global _conn, travel_graph
++    global _pool, travel_graph
+ 
+     try:
+-        _conn = await psycopg.AsyncConnection.connect(
++        # A pool replaces connections that the server has dropped
++        # (hosted databases close idle ones).
++        _pool = AsyncConnectionPool(
+             get_database_url(),
+-            autocommit=True,
+-            row_factory=dict_row,
+-            connect_timeout=5
++            min_size=1,
++            max_size=5,
++            kwargs={
++                "autocommit": True,
++                "row_factory": dict_row,
++                "connect_timeout": 5,
++            },
++            check=AsyncConnectionPool.check_connection,
++            open=False
+         )
+-        checkpointer = AsyncPostgresSaver(_conn)
++        await _pool.open(wait=True, timeout=10)
++        checkpointer = AsyncPostgresSaver(_pool)
+         await checkpointer.setup()
+         travel_graph = graph.compile(checkpointer=checkpointer)
+     except Exception as e:
+         print(f"WARNING: PostgreSQL checkpointer unavailable: {e}")
++        await close_travel_graph()
+         travel_graph = graph.compile()
+ 
+ 
+ async def close_travel_graph():
+-    global _conn
++    global _pool
+ 
+-    if _conn is not None:
+-        await _conn.close()
+-        _conn = None
++    if _pool is not None:
++        await _pool.close()
++        _pool = None
+ 
+ 
+ 
+@@ -430,7 +474,7 @@ async def run_travel_agent(user_input: str, thread_id: str | None = None):
+             "hotel_results": "",
+             "weather_results": "",
+             "itinerary": "",
+-            "llm_calls": 0
++            "llm_calls": None
+         },
+         config=config
+     )
+diff --git a/custom_weather_mcp_server.py b/custom_weather_mcp_server.py
+index b54a0a2..43cdcc4 100644
+--- a/custom_weather_mcp_server.py
++++ b/custom_weather_mcp_server.py
+@@ -11,22 +11,36 @@ mcp = FastMCP("Weather MCP Server")
+ OPENWEATHER_API_KEY = os.getenv("OPENWEATHER_API_KEY")
+ 
+ 
++def _fetch(endpoint: str, city: str):
++    """Call OpenWeather. Return (data, None) or (None, error_dict)."""
++    try:
++        response = requests.get(
++            f"https://api.openweathermap.org/data/2.5/{endpoint}",
++            params={
++                "q": city,
++                "appid": OPENWEATHER_API_KEY,
++                "units": "metric"
++            },
++            timeout=15
++        )
++        data = response.json()
++    except (requests.RequestException, ValueError) as error:
++        # Do not return str(error): it can contain the URL with the API key.
++        return None, {"error": f"Weather request failed ({type(error).__name__})."}
++
++    if response.status_code != 200:
++        return None, {"error": data.get("message", "Weather request failed.")}
++
++    return data, None
++
++
+ @mcp.tool()
+ def get_current_weather(city: str):
+ 
+-    response = requests.get(
+-        "https://api.openweathermap.org/data/2.5/weather",
+-        params={
+-            "q": city,
+-            "appid": OPENWEATHER_API_KEY,
+-            "units": "metric"
+-        }
+-    )
++    data, error = _fetch("weather", city)
+ 
+-    data = response.json()
+-
+-    if response.status_code != 200:
+-        return data
++    if error:
++        return error
+ 
+     return {
+         "city": data["name"],
+@@ -42,35 +56,20 @@ def get_current_weather(city: str):
+ @mcp.tool()
+ def get_forecast(city: str):
+ 
+-    url = (
+-        "https://api.openweathermap.org/data/2.5/forecast"
+-    )
+-
+-    params = {
+-        "q": city,
+-        "appid": OPENWEATHER_API_KEY,
+-        "units": "metric"
+-    }
+-
+-    response = requests.get(
+-        url,
+-        params=params
+-    )
++    data, error = _fetch("forecast", city)
+ 
+-    data = response.json()
+-
+-    forecast = []
++    if error:
++        return error
+ 
+     # Return first 5 forecast entries
+-    for item in data["list"][:5]:
+-
+-        forecast.append(
+-            {
+-                "datetime": item["dt_txt"],
+-                "temperature": item["main"]["temp"],
+-                "weather": item["weather"][0]["description"]
+-            }
+-        )
++    forecast = [
++        {
++            "datetime": item["dt_txt"],
++            "temperature": item["main"]["temp"],
++            "weather": item["weather"][0]["description"]
++        }
++        for item in data["list"][:5]
++    ]
+ 
+     return {
+         "city": city,
+diff --git a/mcp_client.py b/mcp_client.py
+index 4b60cd8..bee6cf4 100644
+--- a/mcp_client.py
++++ b/mcp_client.py
+@@ -49,7 +49,8 @@ WEATHER_ENV["OPENWEATHER_API_KEY"] = (
+ 
+ llm = ChatGroq(
+     model="openai/gpt-oss-120b",
+-    api_key=GROQ_API_KEY
++    api_key=GROQ_API_KEY,
++    reasoning_effort="low"
+ )
+ 
+ 
+diff --git a/static/script.js b/static/script.js
+index e77b7d1..46fe449 100644
+--- a/static/script.js
++++ b/static/script.js
+@@ -42,8 +42,9 @@ function showResult(answer, threadId) {
+     const resultBox = document.getElementById("resultBox");
+     const threadInfo = document.getElementById("threadInfo");
+ 
+-    if (typeof marked !== "undefined") {
+-        resultBox.innerHTML = marked.parse(answer);
++    // The answer includes text taken from web searches, so sanitize the HTML.
++    if (typeof marked !== "undefined" && typeof DOMPurify !== "undefined") {
++        resultBox.innerHTML = DOMPurify.sanitize(marked.parse(answer));
+     } else {
+         resultBox.innerText = answer;
+     }
+@@ -59,6 +60,11 @@ function showResult(answer, threadId) {
+ }
+ 
+ async function sendMessage() {
++    // Ctrl+Enter must not start a second request while one is running.
++    if (document.getElementById("sendBtn").disabled) {
++        return;
++    }
++
+     hideError();
+ 
+     const input = document.getElementById("userInput");
+@@ -83,7 +89,10 @@ async function sendMessage() {
+             })
+         });
+ 
+-        const data = await response.json();
++        // A proxy or server crash can answer with a non-JSON page.
++        const data = await response.json().catch(() => ({
++            error: `Server error (${response.status}).`
++        }));
+ 
+         if (!response.ok || !data.success) {
+             throw new Error(data.error || "Something went wrong.");
+@@ -161,15 +170,20 @@ function downloadPDF() {
+         }
+     };
+ 
++    // Show the PDF title only while exporting.
++    pdfContent.classList.add("exporting");
++
+     html2pdf()
+         .set(options)
+         .from(pdfContent)
+         .save()
+         .then(() => {
++            pdfContent.classList.remove("exporting");
+             downloadBtn.textContent = oldText;
+             downloadBtn.disabled = false;
+         })
+         .catch(() => {
++            pdfContent.classList.remove("exporting");
+             downloadBtn.textContent = oldText;
+             downloadBtn.disabled = false;
+             showError("Could not download PDF.");
+diff --git a/static/style.css b/static/style.css
+index d38b117..31d55b3 100644
+--- a/static/style.css
++++ b/static/style.css
+@@ -286,6 +286,10 @@ textarea::placeholder {
+     margin-bottom: 20px;
+ }
+ 
++.exporting .pdf-title {
++    display: block;
++}
++
+ .result-box {
+     background: #ffffff;
+     color: #1f2937;
+diff --git a/templates/index.html b/templates/index.html
+index a03923e..87455e1 100644
+--- a/templates/index.html
++++ b/templates/index.html
+@@ -117,7 +117,10 @@
+     </footer>
+ 
+     <!-- Markdown Renderer -->
+-    <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
++    <script src="https://cdn.jsdelivr.net/npm/marked@18.4.1/lib/marked.umd.js"></script>
++
++    <!-- HTML Sanitizer -->
++    <script src="https://cdn.jsdelivr.net/npm/dompurify@3.4.18/dist/purify.min.js"></script>
+ 
+     <!-- PDF Download Library -->
+     <script src="https://cdnjs.cloudflare.com/ajax/libs/html2pdf.js/0.10.1/html2pdf.bundle.min.js"></script>
+diff --git a/tests/test_async_flow.py b/tests/test_async_flow.py
+index 9d89ba3..21aea27 100644
+--- a/tests/test_async_flow.py
++++ b/tests/test_async_flow.py
+@@ -91,32 +91,32 @@ class AsyncFlowTests(unittest.TestCase):
+ 
+     def test_postgres_checkpointer_uses_async_api(self):
+         async def run_test():
+-            connection = AsyncMock()
+-            connect = AsyncMock(return_value=connection)
++            pool = AsyncMock()
+             with (
+                 patch.object(
+-                    backend.psycopg.AsyncConnection,
+-                    "connect",
+-                    new=connect
++                    backend, "AsyncConnectionPool", return_value=pool
+                 ),
+                 patch.object(
+-                    backend.AsyncPostgresSaver,
+-                    "setup",
+-                    new_callable=AsyncMock
+-                ) as setup,
++                    backend, "AsyncPostgresSaver"
++                ) as saver_class,
++                patch.object(backend.graph, "compile") as compile_graph,
+             ):
++                saver_class.return_value.setup = AsyncMock()
++                original_graph = backend.travel_graph
+                 try:
+                     await backend.initialize_travel_graph()
+ 
+-                    connect.assert_awaited_once()
+-                    setup.assert_awaited_once()
+-                    self.assertIs(
+-                        backend.travel_graph.checkpointer.conn,
+-                        connection
++                    pool.open.assert_awaited_once()
++                    saver_class.assert_called_once_with(pool)
++                    saver_class.return_value.setup.assert_awaited_once()
++                    compile_graph.assert_called_once_with(
++                        checkpointer=saver_class.return_value
+                     )
+                 finally:
+                     await backend.close_travel_graph()
+-                    backend.travel_graph = backend.graph.compile()
++                    backend.travel_graph = original_graph
++
++                pool.close.assert_awaited_once()
+ 
+         asyncio.run(run_test())
+ 
+diff --git a/tools/tavily_tool.py b/tools/tavily_tool.py
+index 55f6661..e46c4c0 100644
+--- a/tools/tavily_tool.py
++++ b/tools/tavily_tool.py
+@@ -5,7 +5,7 @@ from dotenv import load_dotenv
+ load_dotenv()
+ 
+ client = TavilyClient(
+-    api_key=os.getenv("TAVILI_API_KEY")
++    api_key=os.getenv("TAVILY_API_KEY")
+ )
+ 
+ def tavily_search(query):

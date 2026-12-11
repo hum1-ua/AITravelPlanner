@@ -111,3 +111,8 @@ pip-log.txt
 .python-version
 .scrapy
 .webassets-cache
+
+# Secrets and repository data
+.env
+.env.*
+.git

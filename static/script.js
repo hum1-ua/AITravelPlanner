@@ -42,8 +42,9 @@ function showResult(answer, threadId) {
     const resultBox = document.getElementById("resultBox");
     const threadInfo = document.getElementById("threadInfo");
 
-    if (typeof marked !== "undefined") {
-        resultBox.innerHTML = marked.parse(answer);
+    // The answer includes text taken from web searches, so sanitize the HTML.
+    if (typeof marked !== "undefined" && typeof DOMPurify !== "undefined") {
+        resultBox.innerHTML = DOMPurify.sanitize(marked.parse(answer));
     } else {
         resultBox.innerText = answer;
     }
@@ -59,6 +60,11 @@ function showResult(answer, threadId) {
 }
 
 async function sendMessage() {
+    // Ctrl+Enter must not start a second request while one is running.
+    if (document.getElementById("sendBtn").disabled) {
+        return;
+    }
+
     hideError();
 
     const input = document.getElementById("userInput");
@@ -83,7 +89,10 @@ async function sendMessage() {
             })
         });
 
-        const data = await response.json();
+        // A proxy or server crash can answer with a non-JSON page.
+        const data = await response.json().catch(() => ({
+            error: `Server error (${response.status}).`
+        }));
 
         if (!response.ok || !data.success) {
             throw new Error(data.error || "Something went wrong.");
@@ -161,15 +170,20 @@ function downloadPDF() {
         }
     };
 
+    // Show the PDF title only while exporting.
+    pdfContent.classList.add("exporting");
+
     html2pdf()
         .set(options)
         .from(pdfContent)
         .save()
         .then(() => {
+            pdfContent.classList.remove("exporting");
             downloadBtn.textContent = oldText;
             downloadBtn.disabled = false;
         })
         .catch(() => {
+            pdfContent.classList.remove("exporting");
             downloadBtn.textContent = oldText;
             downloadBtn.disabled = false;
             showError("Could not download PDF.");

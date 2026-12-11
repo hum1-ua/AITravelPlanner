@@ -85,6 +85,7 @@ async def travel_planner(request_data: TravelRequest):
                 "answer": result["answer"],
                 "flight_results": result["flight_results"],
                 "hotel_results": result["hotel_results"],
+                "weather_results": result.get("weather_results", ""),
                 "itinerary": result["itinerary"],
                 "llm_calls": result["llm_calls"],
             }
@@ -98,7 +99,7 @@ async def travel_planner(request_data: TravelRequest):
             status_code=500,
             content={
                 "success": False,
-                "error": str(e)
+                "error": "Could not generate the travel plan. Please try again."
             }
         )
 

@@ -5,7 +5,7 @@ from dotenv import load_dotenv
 load_dotenv()
 
 client = TavilyClient(
-    api_key=os.getenv("TAVILI_API_KEY")
+    api_key=os.getenv("TAVILY_API_KEY")
 )
 
 def tavily_search(query):

@@ -12,8 +12,9 @@ import operator
 import uuid
 import asyncio
 import json
-import psycopg
+import logging
 from psycopg.rows import dict_row
+from psycopg_pool import AsyncConnectionPool
 
 from langgraph.graph import StateGraph, START, END
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
@@ -27,6 +28,9 @@ from langchain_groq import ChatGroq
 # from tools.tavily_tool import tavily_search
 # from tools.flight_tool import search_flights
 from mcp_client import tavily_mcp_search, aviation_mcp_call, extract_destination, forecast_mcp_search, weather_mcp_search
+
+
+logger = logging.getLogger(__name__)
 
 
 def get_database_url():
@@ -58,6 +62,24 @@ def _limit_prompt_text(value: object, max_chars: int = 1000) -> str:
     return text
 
 
+def _content_to_text(result: object) -> str:
+    """Return the plain text of an MCP tool result (a list of content blocks)."""
+    if isinstance(result, list):
+        return "\n".join(
+            str(item.get("text", item)) if isinstance(item, dict) else str(item)
+            for item in result
+        )
+    return str(result)
+
+
+def _add_llm_calls(current: int, update: int | None) -> int:
+    # None starts a new request: the counter must not carry over
+    # from earlier requests saved in the same thread.
+    if update is None:
+        return 0
+    return current + update
+
+
 def _aviation_tool_error(result) -> str | None:
     if not isinstance(result, list):
         return None
@@ -86,7 +108,9 @@ def _aviation_tool_error(result) -> str | None:
 
 llm = ChatGroq(
     model="openai/gpt-oss-120b",
-    api_key=GROQ_API_KEY
+    api_key=GROQ_API_KEY,
+    # Reasoning tokens use up max_tokens and can leave the answer cut or empty.
+    reasoning_effort="low"
 )
 
 
@@ -100,7 +124,7 @@ class TravelState(TypedDict):
     flight_results: str
     hotel_results: str
     itinerary: str
-    llm_calls: Annotated[int, operator.add]
+    llm_calls: Annotated[int, _add_llm_calls]
     weather_results: str
 
 
@@ -140,6 +164,7 @@ Return concise travel guidance.
 # Flight Agent
 async def flight_agent(state: TravelState):
     query = state["user_query"]
+    llm_calls = 0
 
     try:
         airports, airlines = await asyncio.gather(
@@ -185,10 +210,11 @@ async def flight_agent(state: TravelState):
             ], max_tokens=512)
 
             flight_data = response.content
+            llm_calls = 1
 
-    except Exception as e:
-
-        flight_data = f"Flight information unavailable: {str(e)}"
+    except Exception:
+        logger.exception("Flight agent failed")
+        flight_data = "Flight information unavailable."
 
     return {
         "flight_results": flight_data,
@@ -197,7 +223,7 @@ async def flight_agent(state: TravelState):
                 content="Flight recommendations generated"
             )
         ],
-        "llm_calls": 1
+        "llm_calls": llm_calls
     }
 
 
@@ -209,19 +235,18 @@ async def flight_agent(state: TravelState):
 async def hotel_agent(state: TravelState):
     query = f"Best hotels for {state['user_query']}"
     try:
-        hotel_results = await tavily_mcp_search(query)
-    except Exception as e:
-        hotel_results = f"Hotel information unavailable: {str(e)}"
+        hotel_results = _content_to_text(await tavily_mcp_search(query))
+    except Exception:
+        # The exception text can include the Tavily URL, which carries the API key.
+        logger.exception("Hotel agent failed")
+        hotel_results = "Hotel information unavailable."
 
     return {
         "hotel_results": hotel_results,
         "messages": [
             AIMessage(content="Hotel information fetched.")
-        ],
-        "llm_calls": 1
+        ]
     }
-
-
 
 
 # =========================
@@ -229,35 +254,39 @@ async def hotel_agent(state: TravelState):
 # =========================
 
 async def weather_agent(state: TravelState):
-    city = await extract_destination(state["user_query"])
+    llm_calls = 0
 
     try:
+        city = await extract_destination(state["user_query"])
+        llm_calls = 1
+
         weather_data, forecast_data = await asyncio.gather(
             weather_mcp_search(city),
             forecast_mcp_search(city),
             return_exceptions=True
         )
+
         if isinstance(weather_data, Exception):
-            weather_data = f"Unavailable: {weather_data}"
+            logger.warning("Current weather failed: %s", weather_data)
+            weather_data = "Unavailable"
         if isinstance(forecast_data, Exception):
-            forecast_data = f"Unavailable: {forecast_data}"
-    except Exception as e:
-        weather_data = f"Unavailable: {e}"
-        forecast_data = f"Unavailable: {e}"
+            logger.warning("Forecast failed: %s", forecast_data)
+            forecast_data = "Unavailable"
+    except Exception:
+        logger.exception("Weather agent failed")
+        weather_data = forecast_data = "Unavailable"
 
     return {
-        "weather_results": f"""
-        Current Weather:
-        {weather_data}
-
-        Forecast:
-        {forecast_data}
-        """,
+        "weather_results": (
+            f"Current Weather:\n{_content_to_text(weather_data)}\n\n"
+            f"Forecast:\n{_content_to_text(forecast_data)}"
+        ),
         "messages": [
             AIMessage(
                 content="Weather information fetched"
             )
-        ]
+        ],
+        "llm_calls": llm_calls
     }
 
 
@@ -319,7 +348,7 @@ Weather:
 {_limit_prompt_text(state['weather_results'])}
 
 Itinerary:
-{_limit_prompt_text(state['itinerary'])}
+{_limit_prompt_text(state['itinerary'], 3500)}
 
 Format the final answer beautifully using these sections:
 
@@ -342,7 +371,10 @@ Important:
     response = await llm.ainvoke([
         SystemMessage(content="You are a professional AI travel booking assistant."),
         HumanMessage(content=final_prompt)
-    ], max_tokens=1024)
+    ], max_tokens=1800)
+
+    if not response.content.strip():
+        response = AIMessage(content=state["itinerary"])
 
     return {
         "messages": [response],
@@ -375,34 +407,44 @@ graph.add_edge("final_agent", END)
 # =========================
 # PostgreSQL Checkpointer
 # =========================
-_conn: psycopg.AsyncConnection | None = None
+_pool: AsyncConnectionPool | None = None
 travel_graph = graph.compile()
 
 
 async def initialize_travel_graph():
-    global _conn, travel_graph
+    global _pool, travel_graph
 
     try:
-        _conn = await psycopg.AsyncConnection.connect(
+        # A pool replaces connections that the server has dropped
+        # (hosted databases close idle ones).
+        _pool = AsyncConnectionPool(
             get_database_url(),
-            autocommit=True,
-            row_factory=dict_row,
-            connect_timeout=5
+            min_size=1,
+            max_size=5,
+            kwargs={
+                "autocommit": True,
+                "row_factory": dict_row,
+                "connect_timeout": 5,
+            },
+            check=AsyncConnectionPool.check_connection,
+            open=False
         )
-        checkpointer = AsyncPostgresSaver(_conn)
+        await _pool.open(wait=True, timeout=10)
+        checkpointer = AsyncPostgresSaver(_pool)
         await checkpointer.setup()
         travel_graph = graph.compile(checkpointer=checkpointer)
     except Exception as e:
         print(f"WARNING: PostgreSQL checkpointer unavailable: {e}")
+        await close_travel_graph()
         travel_graph = graph.compile()
 
 
 async def close_travel_graph():
-    global _conn
+    global _pool
 
-    if _conn is not None:
-        await _conn.close()
-        _conn = None
+    if _pool is not None:
+        await _pool.close()
+        _pool = None
 
 
 
@@ -430,7 +472,7 @@ async def run_travel_agent(user_input: str, thread_id: str | None = None):
             "hotel_results": "",
             "weather_results": "",
             "itinerary": "",
-            "llm_calls": 0
+            "llm_calls": None
         },
         config=config
     )
