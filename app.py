@@ -1,6 +1,8 @@
+"""FastAPI application: web page and API endpoints."""
+
+import logging
 from contextlib import asynccontextmanager
 from pathlib import Path
-import traceback
 
 import uvicorn
 from fastapi import FastAPI, Request
@@ -12,6 +14,7 @@ from pydantic import BaseModel
 from backend import close_travel_graph, initialize_travel_graph, run_travel_agent
 
 BASE_DIR = Path(__file__).resolve().parent
+logger = logging.getLogger(__name__)
 
 
 @asynccontextmanager
@@ -31,23 +34,17 @@ app = FastAPI(
 )
 
 
-app.mount(
-    "/static",
-    StaticFiles(directory=str(BASE_DIR / "static")),
-    name="static"
-)
-
-
-templates = Jinja2Templates(
-    directory=str(BASE_DIR / "templates")
-)
-
+app.mount("/static", StaticFiles(directory=BASE_DIR / "static"), name="static")
+templates = Jinja2Templates(directory=BASE_DIR / "templates")
 
 
 class TravelRequest(BaseModel):
     message: str
     thread_id: str | None = None
 
+
+def _error_response(status_code: int, message: str) -> JSONResponse:
+    return JSONResponse(status_code=status_code, content={"success": False, "error": message})
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -61,48 +58,21 @@ async def home(request: Request):
 
 @app.post("/api/travel")
 async def travel_planner(request_data: TravelRequest):
+    user_message = request_data.message.strip()
+
+    if not user_message:
+        return _error_response(400, "Message cannot be empty.")
+
     try:
-        user_message = request_data.message.strip()
-
-        if not user_message:
-            return JSONResponse(
-                status_code=400,
-                content={
-                    "success": False,
-                    "error": "Message cannot be empty."
-                }
-            )
-
         result = await run_travel_agent(
             user_input=user_message,
-            thread_id=request_data.thread_id
+            thread_id=request_data.thread_id,
         )
+    except Exception:
+        logger.exception("Travel request failed")
+        return _error_response(500, "Could not generate the travel plan. Please try again.")
 
-        return JSONResponse(
-            content={
-                "success": True,
-                "thread_id": result["thread_id"],
-                "answer": result["answer"],
-                "flight_results": result["flight_results"],
-                "hotel_results": result["hotel_results"],
-                "weather_results": result.get("weather_results", ""),
-                "itinerary": result["itinerary"],
-                "llm_calls": result["llm_calls"],
-            }
-        )
-
-    except Exception as e:
-        print("ERROR:", e)
-        traceback.print_exc()
-
-        return JSONResponse(
-            status_code=500,
-            content={
-                "success": False,
-                "error": "Could not generate the travel plan. Please try again."
-            }
-        )
-
+    return JSONResponse(content={"success": True, **result})
 
 
 @app.get("/health")
@@ -116,7 +86,6 @@ async def health_check():
 @app.get("/favicon.ico")
 async def favicon():
     return JSONResponse(content={})
-
 
 
 if __name__ == "__main__":

@@ -177,16 +177,13 @@ function downloadPDF() {
         .set(options)
         .from(pdfContent)
         .save()
-        .then(() => {
-            pdfContent.classList.remove("exporting");
-            downloadBtn.textContent = oldText;
-            downloadBtn.disabled = false;
-        })
         .catch(() => {
+            showError("Could not download PDF.");
+        })
+        .finally(() => {
             pdfContent.classList.remove("exporting");
             downloadBtn.textContent = oldText;
             downloadBtn.disabled = false;
-            showError("Could not download PDF.");
         });
 }
 

@@ -1,13 +1,14 @@
-from mcp.server.fastmcp import FastMCP
+"""Local MCP server with two OpenWeather tools."""
+
+import os
+
 import requests
-import os 
 from dotenv import load_dotenv
+from mcp.server.fastmcp import FastMCP
 
 load_dotenv()
 
 mcp = FastMCP("Weather MCP Server")
-
-
 OPENWEATHER_API_KEY = os.getenv("OPENWEATHER_API_KEY")
 
 
@@ -36,7 +37,6 @@ def _fetch(endpoint: str, city: str):
 
 @mcp.tool()
 def get_current_weather(city: str):
-
     data, error = _fetch("weather", city)
 
     if error:
@@ -52,10 +52,8 @@ def get_current_weather(city: str):
     }
 
 
-
 @mcp.tool()
 def get_forecast(city: str):
-
     data, error = _fetch("forecast", city)
 
     if error:
@@ -75,8 +73,6 @@ def get_forecast(city: str):
         "city": city,
         "forecast": forecast
     }
-
-
 
 
 if __name__ == "__main__":

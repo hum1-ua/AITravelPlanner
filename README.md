@@ -118,16 +118,16 @@ Returns the basic API status.
 AITravelPlanner/
 ├── app.py                       # FastAPI application and endpoints
 ├── backend.py                   # LangGraph agents and PostgreSQL persistence
+├── prompts.py                   # Prompts sent to the model
+├── config.py                    # Environment variables and API keys
 ├── mcp_client.py                # Tavily, AviationStack, and Weather MCP clients
 ├── custom_weather_mcp_server.py # Local OpenWeather MCP server
 ├── requirements.txt             # Pinned Python dependencies
 ├── static/
 │   ├── script.js                # Form submission and result rendering
 │   └── style.css                # Interface styles
-├── templates/
-│   └── index.html               # Travel planner page
-├── tests/
-└── tools/                       # Legacy direct API integrations
+└── templates/
+    └── index.html               # Travel planner page
 ```
 
 ![AI Travel Planner architecture](schema.jpg)
