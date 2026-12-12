@@ -1,19 +1,23 @@
 """Travel planning workflow.
 
-Three agents (flights, hotels, weather) run in parallel. Their results feed
-the itinerary agent, and the final agent formats the answer.
+1. understand_request turns the message (and earlier messages in the same
+   conversation) into one complete trip request.
+2. Three agents (flights, hotels, weather) run in parallel.
+3. The itinerary agent combines their results and the final agent formats the answer.
 """
 
 import asyncio
 import json
 import logging
 import operator
+import re
 import uuid
 from typing import Annotated, TypedDict
 
 # config loads .env, so it must be imported before the libraries below.
 import config
 
+from groq import RateLimitError as LLMRateLimitError
 from langchain_core.messages import AIMessage, AnyMessage, HumanMessage, SystemMessage
 from langchain_groq import ChatGroq
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
@@ -29,13 +33,31 @@ from mcp_client import (
     weather_mcp_search,
 )
 
+__all__ = [
+    "LLMRateLimitError",
+    "close_travel_graph",
+    "initialize_travel_graph",
+    "run_travel_agent",
+]
+
 logger = logging.getLogger(__name__)
+
+# Name given to the final answer, so later requests can tell it from other AI messages.
+FINAL_ANSWER_NAME = "travel_plan"
+# How many earlier exchanges (question and answer) the model gets to read.
+HISTORY_EXCHANGES = 2
+# Routes requested from AviationStack for one trip.
+ROUTES_LIMIT = 20
+IATA_CODE = re.compile(r"^[A-Z]{3}$")
 
 llm = ChatGroq(
     model="openai/gpt-oss-120b",
     api_key=config.GROQ_API_KEY,
     # Reasoning tokens use up max_tokens and can leave the answer cut or empty.
     reasoning_effort="low",
+    timeout=60,
+    # Groq answers 429 when the tokens-per-minute limit is reached; retrying waits for it.
+    max_retries=4,
 )
 
 
@@ -53,11 +75,19 @@ def _add_llm_calls(current: int, update: int | None) -> int:
 
 
 class TravelState(TypedDict):
-    """Data shared by all agents. Each agent returns the fields it updates."""
+    """Data shared by all agents. Each agent returns the fields it updates.
+
+    user_query is what the user typed; trip_request is the complete request
+    after taking the conversation into account, and is what the agents use.
+    """
 
     messages: Annotated[list[AnyMessage], operator.add]
     llm_calls: Annotated[int, _add_llm_calls]
     user_query: str
+    trip_request: str
+    destination: str
+    origin_iata: str
+    destination_iata: str
     flight_results: str
     hotel_results: str
     weather_results: str
@@ -98,73 +128,164 @@ async def _ask_llm(system_prompt: str, user_prompt: str, max_tokens: int) -> AIM
 # Flight agent
 # =========================
 
-def _aviation_tool_error(result: object) -> str | None:
-    """Return the error reported inside an AviationStack result, if any."""
-    if not isinstance(result, list):
-        return None
+# =========================
+# Understand request
+# =========================
 
-    for item in result:
-        if not isinstance(item, dict) or not isinstance(item.get("text"), str):
-            continue
-
-        try:
-            data = json.loads(item["text"])
-        except json.JSONDecodeError:
-            continue
-
-        if isinstance(data, dict) and data.get("ok") is False:
-            return str(data.get("error", "AviationStack request failed."))
-
-    return None
+def _format_history(messages: list[AnyMessage]) -> str:
+    """Write the last exchanges of the conversation as text for the prompt."""
+    lines = []
+    for message in messages:
+        if isinstance(message, HumanMessage):
+            lines.append(f"User: {_truncate(message.content, 300)}")
+        elif isinstance(message, AIMessage) and message.name == FINAL_ANSWER_NAME:
+            lines.append(f"Assistant: {_truncate(message.content, 500)}")
+    return "\n".join(lines[-2 * HISTORY_EXCHANGES:])
 
 
-async def _fetch_aviation_data(tool_name: str) -> tuple[bool, str]:
-    """Call an AviationStack tool. Return (succeeded, text for the prompt)."""
+def _parse_trip(text: str, user_query: str) -> dict[str, str]:
+    """Read the model's JSON answer. On any problem, use the user's own message."""
+    trip = {
+        "trip_request": user_query,
+        "destination": "",
+        "origin_iata": "",
+        "destination_iata": "",
+    }
+
+    match = re.search(r"\{.*\}", text, re.DOTALL)
     try:
-        result = await aviation_mcp_call(tool_name)
-    except Exception as error:
-        return False, f"Unavailable: {error}"
+        data = json.loads(match.group()) if match else None
+    except json.JSONDecodeError:
+        data = None
 
-    error_message = _aviation_tool_error(result)
-    if error_message:
-        return False, f"Unavailable: {error_message}"
+    if not isinstance(data, dict):
+        logger.warning("The model did not return a valid trip description.")
+        return trip
 
-    return True, str(result)[:100]
+    for key in ("trip_request", "destination"):
+        value = data.get(key)
+        if isinstance(value, str) and value.strip():
+            trip[key] = value.strip()
+
+    for key in ("origin_iata", "destination_iata"):
+        code = str(data.get(key) or "").strip().upper()
+        if IATA_CODE.match(code):
+            trip[key] = code
+
+    return trip
+
+
+async def understand_request(state: TravelState):
+    prompt = prompts.UNDERSTAND_PROMPT.format(
+        # The last message is the one being answered now.
+        history=_format_history(state["messages"][:-1]) or "(none)",
+        message=_truncate(state["user_query"], 2000),
+    )
+
+    try:
+        response = await llm.ainvoke(prompt, max_tokens=600)
+    except LLMRateLimitError:
+        raise
+    except Exception:
+        logger.exception("Could not understand the request")
+        return _parse_trip("", state["user_query"])
+
+    return {
+        **_parse_trip(response.content, state["user_query"]),
+        "llm_calls": 1,
+    }
+
+
+# =========================
+# Flight agent
+# =========================
+
+def _parse_aviation_result(result: object) -> tuple[list[dict], str | None]:
+    """Return (records, error) from an AviationStack tool result."""
+    if isinstance(result, list):
+        for item in result:
+            text = item.get("text") if isinstance(item, dict) else None
+            try:
+                data = json.loads(text) if isinstance(text, str) else None
+            except json.JSONDecodeError:
+                continue
+
+            if not isinstance(data, dict):
+                continue
+            if data.get("ok") is False:
+                return [], str(data.get("error", "AviationStack request failed."))
+            if isinstance(data.get("data"), list):
+                return data["data"], None
+
+    return [], "AviationStack returned an unexpected response."
+
+
+def _format_routes(records: list[dict]) -> str:
+    """Summarize routes as one line per airline, with its flight numbers."""
+    flights_by_airline: dict[str, list[str]] = {}
+
+    for record in records:
+        airline = str(record.get("airline_iata") or "?")
+        flight = f"{airline}{record.get('flight_number') or ''}"
+        flights = flights_by_airline.setdefault(airline, [])
+        if flight not in flights:
+            flights.append(flight)
+
+    if not flights_by_airline:
+        return "No direct route found."
+
+    return "\n".join(
+        f"{airline}: {', '.join(flights[:5])}"
+        for airline, flights in list(flights_by_airline.items())[:15]
+    )
+
+
+def _flight_update(flight_results: str, llm_calls: int = 0) -> dict:
+    return {"flight_results": flight_results, "llm_calls": llm_calls}
 
 
 async def flight_agent(state: TravelState):
-    llm_calls = 0
+    origin, destination = state["origin_iata"], state["destination_iata"]
 
-    try:
-        (airports_ok, airport_data), (airlines_ok, airline_data) = await asyncio.gather(
-            _fetch_aviation_data("list_airports"),
-            _fetch_aviation_data("list_airlines"),
+    if not origin or not destination:
+        return _flight_update(
+            "Flight information is unavailable because the departure and arrival "
+            "airports could not be identified. Mention both cities in the request."
         )
 
-        if airports_ok or airlines_ok:
-            prompt = prompts.FLIGHT_PROMPT.format(
-                query=_truncate(state["user_query"]),
-                airport_data=airport_data,
-                airline_data=airline_data,
-            )
-            response = await _ask_llm(prompts.FLIGHT_SYSTEM, prompt, max_tokens=512)
-            flight_results = response.content
-            llm_calls = 1
-        else:
-            # Some AviationStack plans do not allow these lookups.
-            flight_results = (
-                "Flight information is unavailable because the current "
-                "AviationStack plan restricts airport and airline lookups."
-            )
+    try:
+        result = await aviation_mcp_call(
+            "list_routes",
+            {"dep_iata": origin, "arr_iata": destination, "limit": ROUTES_LIMIT},
+        )
+        records, error = _parse_aviation_result(result)
+    except Exception:
+        logger.exception("Flight route lookup failed")
+        records, error = [], "The request failed."
+
+    if error:
+        # Some AviationStack plans do not include route lookups.
+        logger.warning("AviationStack routes unavailable: %s", error)
+        return _flight_update(
+            "Flight information is unavailable because AviationStack could not "
+            "return routes (some plans do not include route lookups)."
+        )
+
+    try:
+        prompt = prompts.FLIGHT_PROMPT.format(
+            query=_truncate(state["trip_request"]),
+            origin=origin,
+            destination=destination,
+            route_data=_format_routes(records),
+        )
+        response = await _ask_llm(prompts.FLIGHT_SYSTEM, prompt, max_tokens=512)
+    except LLMRateLimitError:
+        raise
     except Exception:
         logger.exception("Flight agent failed")
-        flight_results = "Flight information unavailable."
+        return _flight_update("Flight information unavailable.")
 
-    return {
-        "flight_results": flight_results,
-        "messages": [AIMessage(content="Flight recommendations generated")],
-        "llm_calls": llm_calls,
-    }
+    return _flight_update(response.content, llm_calls=1)
 
 
 # =========================
@@ -172,7 +293,7 @@ async def flight_agent(state: TravelState):
 # =========================
 
 async def hotel_agent(state: TravelState):
-    query = f"Best hotels for {state['user_query']}"
+    query = f"Best hotels for {state['trip_request']}"
 
     try:
         hotel_results = _content_to_text(await tavily_mcp_search(query))
@@ -181,21 +302,12 @@ async def hotel_agent(state: TravelState):
         logger.exception("Hotel agent failed")
         hotel_results = "Hotel information unavailable."
 
-    return {
-        "hotel_results": hotel_results,
-        "messages": [AIMessage(content="Hotel information fetched.")],
-    }
+    return {"hotel_results": hotel_results}
 
 
 # =========================
 # Weather agent
 # =========================
-
-async def extract_destination(query: str) -> str:
-    """Ask the model for the destination named in the user's request."""
-    response = await llm.ainvoke(prompts.DESTINATION_PROMPT.format(query=query))
-    return response.content.strip()
-
 
 def _weather_text(result: object, label: str) -> str:
     """Turn a weather lookup result, or its exception, into text."""
@@ -206,13 +318,10 @@ def _weather_text(result: object, label: str) -> str:
 
 
 async def weather_agent(state: TravelState):
-    llm_calls = 0
+    city = state["destination"]
     current = forecast = "Unavailable"
 
-    try:
-        city = await extract_destination(state["user_query"])
-        llm_calls = 1
-
+    if city:
         current_result, forecast_result = await asyncio.gather(
             weather_mcp_search(city),
             forecast_mcp_search(city),
@@ -220,13 +329,9 @@ async def weather_agent(state: TravelState):
         )
         current = _weather_text(current_result, "Current weather")
         forecast = _weather_text(forecast_result, "Forecast")
-    except Exception:
-        logger.exception("Weather agent failed")
 
     return {
         "weather_results": f"Current Weather:\n{current}\n\nForecast:\n{forecast}",
-        "messages": [AIMessage(content="Weather information fetched")],
-        "llm_calls": llm_calls,
     }
 
 
@@ -236,18 +341,14 @@ async def weather_agent(state: TravelState):
 
 async def itinerary_agent(state: TravelState):
     prompt = prompts.ITINERARY_PROMPT.format(
-        query=_truncate(state["user_query"]),
+        query=_truncate(state["trip_request"]),
         flights=_truncate(state["flight_results"]),
         hotels=_truncate(state["hotel_results"]),
         weather=_truncate(state["weather_results"]),
     )
     response = await _ask_llm(prompts.ITINERARY_SYSTEM, prompt, max_tokens=1024)
 
-    return {
-        "itinerary": response.content,
-        "messages": [response],
-        "llm_calls": 1,
-    }
+    return {"itinerary": response.content, "llm_calls": 1}
 
 
 # =========================
@@ -256,7 +357,7 @@ async def itinerary_agent(state: TravelState):
 
 async def final_agent(state: TravelState):
     prompt = prompts.FINAL_PROMPT.format(
-        query=_truncate(state["user_query"]),
+        query=_truncate(state["trip_request"]),
         flights=_truncate(state["flight_results"]),
         hotels=_truncate(state["hotel_results"]),
         weather=_truncate(state["weather_results"]),
@@ -264,11 +365,11 @@ async def final_agent(state: TravelState):
     )
     response = await _ask_llm(prompts.FINAL_SYSTEM, prompt, max_tokens=1800)
 
-    if not response.content.strip():
-        response = AIMessage(content=state["itinerary"])
+    answer = response.content.strip() or state["itinerary"]
 
     return {
-        "messages": [response],
+        # Only the user's messages and these answers are kept as conversation history.
+        "messages": [AIMessage(content=answer, name=FINAL_ANSWER_NAME)],
         "llm_calls": 1,
     }
 
@@ -280,14 +381,17 @@ async def final_agent(state: TravelState):
 def _build_graph() -> StateGraph:
     builder = StateGraph(TravelState)
 
+    builder.add_node("understand_request", understand_request)
     builder.add_node("flight_agent", flight_agent)
     builder.add_node("hotel_agent", hotel_agent)
     builder.add_node("weather_agent", weather_agent)
     builder.add_node("itinerary_agent", itinerary_agent)
     builder.add_node("final_agent", final_agent)
 
+    builder.add_edge(START, "understand_request")
+
     for agent in ("flight_agent", "hotel_agent", "weather_agent"):
-        builder.add_edge(START, agent)
+        builder.add_edge("understand_request", agent)
         builder.add_edge(agent, "itinerary_agent")
 
     builder.add_edge("itinerary_agent", "final_agent")
@@ -331,8 +435,10 @@ async def initialize_travel_graph():
         checkpointer = AsyncPostgresSaver(_pool)
         await checkpointer.setup()
         travel_graph = graph.compile(checkpointer=checkpointer)
-    except Exception as error:
-        print(f"WARNING: PostgreSQL checkpointer unavailable: {error}")
+    except Exception:
+        logger.exception(
+            "PostgreSQL checkpointer unavailable; conversations will not be remembered"
+        )
         await close_travel_graph()
         travel_graph = graph.compile()
 
@@ -356,6 +462,10 @@ async def run_travel_agent(user_input: str, thread_id: str | None = None):
         "messages": [HumanMessage(content=user_input)],
         "llm_calls": None,
         "user_query": user_input,
+        "trip_request": user_input,
+        "destination": "",
+        "origin_iata": "",
+        "destination_iata": "",
         "flight_results": "",
         "hotel_results": "",
         "weather_results": "",

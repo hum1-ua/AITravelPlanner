@@ -4,38 +4,44 @@ FLIGHT_SYSTEM = "You are an expert travel flight planner."
 ITINERARY_SYSTEM = "You are an expert travel planner."
 FINAL_SYSTEM = "You are a professional AI travel booking assistant."
 
-DESTINATION_PROMPT = """
-    Extract only the destination city or country.
+UNDERSTAND_PROMPT = """
+You prepare travel requests for a trip planner.
 
-    Query:
-    {query}
+Conversation so far (may be empty):
+{history}
 
-    Return only destination name.
-    """
+New user message:
+{message}
+
+If the new message continues or changes the earlier trip (for example "make it cheaper"),
+merge both into one complete request. If it is about a different trip, ignore the earlier ones.
+
+Reply with one JSON object and nothing else, using these keys:
+- "trip_request": the complete, self-contained request, in the user's language
+- "destination": the main city of the trip in English (for a country, its capital or best-known city), or ""
+- "origin_iata": the 3-letter IATA code of the main departure airport, or ""
+- "destination_iata": the 3-letter IATA code of the main arrival airport, or ""
+"""
 
 FLIGHT_PROMPT = """
 You are a travel flight expert.
 
-User Query:
+Trip request:
 {query}
 
-Airport Information:
-{airport_data}
+Route {origin} -> {destination}, from the AviationStack database:
+{route_data}
 
-Airline Information:
-{airline_data}
+Write concise flight guidance:
 
-Generate:
+1. Airlines and flight numbers on this route (only those in the data above)
+2. Typical flight duration (estimate)
+3. Estimated airfare range (estimate)
+4. Peak season pricing warning
+5. Booking advice
 
-1. Likely departure airport
-2. Likely arrival airport
-3. Airlines serving this route
-4. Typical flight duration
-5. Estimated airfare range
-6. Peak season pricing warning
-7. Booking advice
-
-Return concise travel guidance.
+Only the airlines and flight numbers above are confirmed. Label anything else as an estimate.
+If no route was found, say so and suggest checking connecting flights.
 """
 
 ITINERARY_PROMPT = """

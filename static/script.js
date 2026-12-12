@@ -1,6 +1,22 @@
 let currentThreadId = localStorage.getItem("travel_thread_id") || null;
 let latestAnswerMarkdown = "";
 
+function startNewConversation() {
+    currentThreadId = null;
+    localStorage.removeItem("travel_thread_id");
+    updateConversationNote();
+
+    document.getElementById("resultSection").classList.add("hidden");
+    document.getElementById("userInput").value = "";
+    hideError();
+}
+
+function updateConversationNote() {
+    // Only offer to start a new trip when there is a previous one.
+    document.querySelector(".conversation-note")
+        .classList.toggle("hidden", !currentThreadId);
+}
+
 function setPrompt(text) {
     document.getElementById("userInput").value = text;
 }
@@ -100,6 +116,7 @@ async function sendMessage() {
 
         currentThreadId = data.thread_id;
         localStorage.setItem("travel_thread_id", currentThreadId);
+        updateConversationNote();
 
         showResult(data.answer, data.thread_id);
 
@@ -192,3 +209,5 @@ document.addEventListener("keydown", function(event) {
         sendMessage();
     }
 });
+
+updateConversationNote();

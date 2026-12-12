@@ -7,13 +7,14 @@ An AI-powered travel planner with a web interface and a FastAPI backend. Describ
 ## Features
 
 - Web form for trip requests and a responsive interface.
-- Flight and airline information through the AviationStack MCP server.
+- Flight routes between the departure and arrival airports of the request, through the AviationStack MCP server.
+- Conversation memory: follow-up messages such as "make it cheaper" continue the previous trip (requires PostgreSQL).
 - Hotel and web search through Tavily MCP.
 - Current weather and forecast through a local OpenWeather MCP server.
 - Trip planning and itinerary generation with Groq's `openai/gpt-oss-120b` model.
 - Conversation state persistence in PostgreSQL using LangGraph.
 
-> Flight information depends on AviationStack's API and plan. It may not include ticket prices for the requested travel dates.
+> Flight information depends on AviationStack's API and plan. Route lookups require the Basic plan or higher; without it, the flight section says the information is unavailable. Ticket prices are never returned, so fares in the answer are estimates.
 
 ## Technology stack
 
@@ -77,7 +78,7 @@ The MCP client is configured in `mcp_client.py` and connects to each server inde
 | Server | Transport | Purpose |
 | --- | --- | --- |
 | Tavily | Remote Streamable HTTP | Web search, including hotel research (`tavily_search`). |
-| AviationStack | Local stdio process launched by `uvx aviationstack-mcp` | Flight-related information, including airport and airline data. |
+| AviationStack | Local stdio process launched by `uvx aviationstack-mcp` | Airlines and flight numbers operating the route (`list_routes`). |
 | Weather | Local stdio process launched with the active Python interpreter | Current conditions (`get_current_weather`) and forecast (`get_forecast`) from OpenWeather. |
 
 The Weather server implementation is in `custom_weather_mcp_server.py`. Its path is resolved from the project directory, and its API key is passed through the server process environment.
@@ -105,6 +106,8 @@ Send a travel request as JSON:
   "message": "I want to travel from New York to Paris from June 10 to June 17 with a budget of USD 2,000."
 }
 ```
+
+Send the `thread_id` from a previous response to continue that conversation (optional, up to 64 letters, digits, `_` or `-`). The message can have up to 2000 characters.
 
 The response includes `answer`, `flight_results`, `hotel_results`, `weather_results`, `itinerary`, `thread_id`, and `llm_calls`.
 
@@ -138,4 +141,5 @@ AITravelPlanner/
 - **Missing API key:** Check that `.env` is in the project root and that the variable names above match exactly.
 - **AviationStack MCP cannot start:** Check that `uvx` is available on `PATH` and that the AviationStack key is valid.
 - **Weather data is unavailable:** Verify the OpenWeather key and the destination name sent to the server.
+- **"The AI service is busy" (HTTP 429):** Groq's free plan limits the tokens per minute. The app already retries; wait a minute and try again.
 - **No flight prices returned:** AviationStack may provide flight information without fares, depending on the route and API plan.

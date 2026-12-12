@@ -9,9 +9,16 @@ from fastapi import FastAPI, Request
 from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
-from backend import close_travel_graph, initialize_travel_graph, run_travel_agent
+from backend import (
+    LLMRateLimitError,
+    close_travel_graph,
+    initialize_travel_graph,
+    run_travel_agent,
+)
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 
 BASE_DIR = Path(__file__).resolve().parent
 logger = logging.getLogger(__name__)
@@ -39,8 +46,9 @@ templates = Jinja2Templates(directory=BASE_DIR / "templates")
 
 
 class TravelRequest(BaseModel):
-    message: str
-    thread_id: str | None = None
+    # The limits protect the model quota and the database from oversized input.
+    message: str = Field(max_length=2000)
+    thread_id: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_-]{1,64}$")
 
 
 def _error_response(status_code: int, message: str) -> JSONResponse:
@@ -67,6 +75,11 @@ async def travel_planner(request_data: TravelRequest):
         result = await run_travel_agent(
             user_input=user_message,
             thread_id=request_data.thread_id,
+        )
+    except LLMRateLimitError:
+        logger.warning("Groq rate limit reached")
+        return _error_response(
+            429, "The AI service is busy right now. Please wait a minute and try again."
         )
     except Exception:
         logger.exception("Travel request failed")
