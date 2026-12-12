@@ -8,7 +8,7 @@ An AI-powered travel planner with a web interface and a FastAPI backend. Describ
 
 - Web form for trip requests and a responsive interface.
 - Flight routes between the departure and arrival airports of the request, through the AviationStack MCP server.
-- Conversation memory: follow-up messages such as "make it cheaper" continue the previous trip (requires PostgreSQL).
+- Conversation memory: follow-up messages such as "make it cheaper" continue the previous trip (kept in PostgreSQL, or in memory while the app runs if there is no database).
 - Hotel and web search through Tavily MCP.
 - Current weather and forecast through a local OpenWeather MCP server.
 - Trip planning and itinerary generation with Groq's `openai/gpt-oss-120b` model.
@@ -28,7 +28,7 @@ An AI-powered travel planner with a web interface and a FastAPI backend. Describ
 ## Requirements
 
 - Python 3.10 or later.
-- A PostgreSQL database accessible from the environment where the app runs.
+- A PostgreSQL database accessible from the environment where the app runs (optional: without it, conversations are kept in memory and lost when the app restarts).
 - API keys for Groq, Tavily, AviationStack, and OpenWeather.
 - Astral `uv` installed and available on `PATH`. The AviationStack MCP server is launched with `uvx aviationstack-mcp`.
 
@@ -69,7 +69,7 @@ Use these variable names exactly:
 - `OPENWEATHER_API_KEY` is passed to the local Weather MCP server.
 - `DATABASE_URL` is the PostgreSQL connection string.
 
-`DATABASE_URL` must point to an active, reachable database. For a database hosted on Render, use its **External Database URL** when running locally. The backend adds `sslmode=require` if the URL does not already include an `sslmode` parameter. Keep `.env` private; do not commit it or share credentials.
+`DATABASE_URL` must point to an active, reachable database. Free Render databases expire after 30 days; a provider without expiry, such as Neon, avoids having to change the URL every month. With Neon, use the direct (not pooled) connection string. For a database hosted on Render, use its **External Database URL** when running locally. The backend adds `sslmode=require` if the URL does not already include an `sslmode` parameter. Keep `.env` private; do not commit it or share credentials.
 
 ## MCP servers
 
@@ -93,7 +93,7 @@ uvicorn app:app --reload --host 127.0.0.1 --port 8000
 
 Open [http://127.0.0.1:8000](http://127.0.0.1:8000) in your browser. You can also start the app with `python app.py`.
 
-The backend initializes the asynchronous PostgreSQL checkpointer during application startup, so the database and required environment variables must be configured before starting the app. MCP processes are started when their tools are requested.
+The backend initializes the asynchronous PostgreSQL checkpointer during application startup, so the environment variables must be configured before starting the app. If the database cannot be reached (it waits up to 30 seconds, enough for a suspended free database to wake up), the app still starts and keeps conversations in memory until it restarts. MCP processes are started when their tools are requested.
 
 ## API
 

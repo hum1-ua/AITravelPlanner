@@ -20,6 +20,7 @@ import config
 from groq import RateLimitError as LLMRateLimitError
 from langchain_core.messages import AIMessage, AnyMessage, HumanMessage, SystemMessage
 from langchain_groq import ChatGroq
+from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from langgraph.graph import END, START, StateGraph
 from psycopg.rows import dict_row
@@ -407,7 +408,8 @@ graph = _build_graph()
 # PostgreSQL checkpointer
 # =========================
 
-# Replaced at startup by a graph that saves its state, if the database is reachable.
+# Replaced at startup by a graph that saves its state in PostgreSQL, or in memory if
+# the database is not reachable.
 travel_graph = graph.compile()
 _pool: AsyncConnectionPool | None = None
 
@@ -425,22 +427,24 @@ async def initialize_travel_graph():
             kwargs={
                 "autocommit": True,
                 "row_factory": dict_row,
-                "connect_timeout": 5,
+                # A free database that was suspended needs a few seconds to wake up.
+                "connect_timeout": 10,
             },
             check=AsyncConnectionPool.check_connection,
             open=False,
         )
-        await _pool.open(wait=True, timeout=10)
+        await _pool.open(wait=True, timeout=30)
 
         checkpointer = AsyncPostgresSaver(_pool)
         await checkpointer.setup()
         travel_graph = graph.compile(checkpointer=checkpointer)
     except Exception:
         logger.exception(
-            "PostgreSQL checkpointer unavailable; conversations will not be remembered"
+            "PostgreSQL checkpointer unavailable; "
+            "conversations are kept in memory until the app restarts"
         )
         await close_travel_graph()
-        travel_graph = graph.compile()
+        travel_graph = graph.compile(checkpointer=InMemorySaver())
 
 
 async def close_travel_graph():

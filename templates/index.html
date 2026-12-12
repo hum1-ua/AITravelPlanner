@@ -4,105 +4,111 @@
     <meta charset="UTF-8">
 
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="description" content="Describe a trip and get flight routes, hotels, weather and a day-by-day itinerary.">
+    <meta name="theme-color" content="#eef1f6">
 
     <title>TripMate AI</title>
+
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@100..125,500..900&family=Source+Serif+4:ital,opsz,wght@0,8..60,400..700;1,8..60,400..700&display=swap">
 
     <link rel="stylesheet" href="/static/style.css">
 </head>
 
 <body>
 
-    <div class="page-bg">
-        <div class="gradient-circle circle-1"></div>
-        <div class="gradient-circle circle-2"></div>
-        <div class="gradient-circle circle-3"></div>
-    </div>
-
     <main class="app-container">
 
-        <section class="hero-section">
-            <div class="badge">
-                ✈️ TripMate AI — A Multi-Agent Travel Planner with LangGraph
-            </div>
+        <header class="site-header">
+            <span class="brand">
+                <span class="brand-mark" aria-hidden="true"></span>
+                TripMate AI
+            </span>
 
-            <h1>
-                Plan Your Perfect Trip with AI
-            </h1>
+            <span class="status-pill">
+                <span class="status-dot" aria-hidden="true"></span>
+                Online
+            </span>
+        </header>
+
+        <section class="hero-section">
+            <h1>Plan the whole trip in one message.</h1>
 
             <p>
-                Search flights, discover hotels, and generate a complete travel itinerary using a multi-agent LangGraph system.
+                Flight routes, hotels, weather and a day-by-day itinerary,
+                built from a single request.
             </p>
         </section>
 
         <section class="planner-card">
+            <div class="planner-inner">
 
-            <div class="card-header">
-                <div>
-                    <h2>Where do you want to go?</h2>
+                <div class="card-header">
+                    <h2>
+                        <label for="userInput">Where do you want to go?</label>
+                    </h2>
                     <p>
                         Example: Plan a complete 7 days Rome trip from Alicante under 1000 €.
                     </p>
                 </div>
 
-                <div class="status-pill">
-                    <span class="status-dot"></span>
-                    Online
+                <div class="input-area">
+                    <textarea
+                        id="userInput"
+                        placeholder="Describe your ideal trip..."
+                    ></textarea>
+
+                    <button id="sendBtn" type="button" onclick="sendMessage()">
+                        <span id="btnText">Generate plan</span>
+                        <span id="btnLoader" class="loader hidden"></span>
+                    </button>
                 </div>
+
+                <p class="conversation-note">
+                    Your next message continues the previous trip.
+                    <button id="newConversationBtn" type="button" class="link-btn" onclick="startNewConversation()">
+                        Start a new trip
+                    </button>
+                </p>
+
+                <div class="quick-prompts">
+                    <span class="quick-label">Try one:</span>
+
+                    <button type="button" onclick="setPrompt('Plan a complete 7 days Rome trip from Alicante under 1000 €.')">
+                        Rome trip
+                    </button>
+
+                    <button type="button" onclick="setPrompt('Plan a 5 days Dubai trip from Dhaka with flights, hotels and sightseeing.')">
+                        Dubai trip
+                    </button>
+
+                    <button type="button" onclick="setPrompt('Plan a 7 days Thailand trip from Bangladesh with budget hotels and sightseeing.')">
+                        Thailand trip
+                    </button>
+
+                    <button type="button" onclick="setPrompt('Give me all country flight info.')">
+                        Global flights
+                    </button>
+                </div>
+
             </div>
-
-            <div class="input-area">
-                <textarea
-                    id="userInput"
-                    placeholder="Describe your ideal trip..."
-                ></textarea>
-
-                <button id="sendBtn" onclick="sendMessage()">
-                    <span id="btnText">Generate Plan</span>
-                    <span id="btnLoader" class="loader hidden"></span>
-                </button>
-            </div>
-
-            <p class="conversation-note">
-                Your next message continues the previous trip.
-                <button id="newConversationBtn" class="link-btn" onclick="startNewConversation()">
-                    Start a new trip
-                </button>
-            </p>
-
-            <div class="quick-prompts">
-                <button onclick="setPrompt('Plan a complete 7 days Rome trip from Alicante under 1000 €.')">
-                    Rome Trip
-                </button>
-
-                <button onclick="setPrompt('Plan a 5 days Dubai trip from Dhaka with flights, hotels and sightseeing.')">
-                    Dubai Trip
-                </button>
-
-                <button onclick="setPrompt('Plan a 7 days Thailand trip from Bangladesh with budget hotels and sightseeing.')">
-                    Thailand Trip
-                </button>
-
-                <button onclick="setPrompt('Give me all country flight info.')">
-                    Global Flights
-                </button>
-            </div>
-
         </section>
 
         <section id="resultSection" class="result-section hidden">
 
             <div class="result-header">
                 <div>
-                    <h2>Your AI Travel Plan</h2>
+                    <h2>Your travel plan</h2>
                     <p id="threadInfo">Thread ID: -</p>
                 </div>
 
                 <div class="result-actions">
-                    <button class="copy-btn" onclick="copyResult()">
+                    <button type="button" class="copy-btn" onclick="copyResult()">
                         Copy
                     </button>
 
-                    <button class="download-btn" onclick="downloadPDF()">
+                    <button type="button" class="download-btn" onclick="downloadPDF()">
                         Download PDF
                     </button>
                 </div>
@@ -115,7 +121,7 @@
 
         </section>
 
-        <section id="errorBox" class="error-box hidden"></section>
+        <section id="errorBox" class="error-box hidden" role="alert"></section>
 
     </main>
 
