@@ -1,4 +1,4 @@
-# AI Travel Planner
+# AI Travel Planner ✈️
 
 An AI-powered travel planner with a web interface and a FastAPI backend. Describe a trip to get flight information, hotel search results, weather and forecast data, and a personalized itinerary. Try it here! https://aitravelplanner-bl5z.onrender.com
 
