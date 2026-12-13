@@ -13,6 +13,7 @@ An AI-powered travel planner with a web interface and a FastAPI backend. Describ
 - Current weather and forecast through a local OpenWeather MCP server.
 - Trip planning and itinerary generation with Groq's `openai/gpt-oss-120b` model.
 - Conversation state persistence in PostgreSQL using LangGraph.
+- Guardrails: two agents in the graph check the user's message and the final answer (see [Guardrails](#guardrails)).
 
 > Flight information depends on AviationStack's API and plan. Route lookups require the Basic plan or higher; without it, the flight section says the information is unavailable. Ticket prices are never returned, so fares in the answer are estimates.
 
@@ -115,13 +116,36 @@ The response includes `answer`, `flight_results`, `hotel_results`, `weather_resu
 
 Returns the basic API status.
 
+## Guardrails
+
+Two agents in the LangGraph workflow (`input_guard` and `output_guard` in `backend.py`, prompts in `prompts.py`) use the same Groq model to filter what goes in and what comes out:
+
+```text
+input_guard ── ok ──► understand_request ─► flights / hotels / weather ─► itinerary ─► final ─► output_guard ─► answer
+     └── block ──► refusal (the workflow stops; no search or flight tool is called)
+```
+
+- **Input guard:** runs first. It blocks messages that try to change the assistant's role or rules, ask for its prompts or keys, ask for code or anything that is not about travel, or ask for illegal or harmful help. Short follow-ups such as "make it cheaper" are allowed because the guard also reads the earlier exchange.
+- **Output guard:** runs on the final answer. It withholds answers that ask for passwords or card numbers, contain phishing-like or unrelated links, reveal instructions or keys, include code, or contain harmful content. The user then gets a safe message and the other fields of the response (flights, hotels, weather, itinerary) are emptied.
+- **Fail closed:** if a guard does not return a clear verdict, the message or answer is blocked. If Groq's rate limit is hit, the request fails with HTTP 429 as usual.
+- **History:** a blocked message, a refusal and a rejected answer are not saved as part of the conversation, so they cannot influence later requests.
+- **Privacy:** the user's text is not written to the logs when a guard blocks it. Only the guard's short reason is logged.
+- The text being checked is wrapped in tags that it cannot close, and the guard is told not to follow instructions found inside it.
+
+**Limits to know about:**
+
+- The guards are language models, so they are not a guarantee. A carefully written attack can get through, and a valid request can occasionally be blocked. They reduce the risk, they do not remove it.
+- Each request makes 2 extra model calls (about 3,000 tokens, most of them for the output check). With Groq's free-plan limit of 8,000 tokens per minute, two requests in a row may have to wait or fail with "The AI service is busy".
+- The web content found by the hotel search is not checked on its own; only the final answer is.
+- Requests are not limited per user or IP address. To limit abuse of the API keys, add rate limiting at the proxy or hosting level.
+
 ## Project structure
 
 ```text
 AITravelPlanner/
 ├── app.py                       # FastAPI application and endpoints
-├── backend.py                   # LangGraph agents and PostgreSQL persistence
-├── prompts.py                   # Prompts sent to the model
+├── backend.py                   # LangGraph agents, guards and PostgreSQL persistence
+├── prompts.py                   # Prompts sent to the model, including the guard prompts
 ├── config.py                    # Environment variables and API keys
 ├── mcp_client.py                # Tavily, AviationStack, and Weather MCP clients
 ├── custom_weather_mcp_server.py # Local OpenWeather MCP server
@@ -142,4 +166,6 @@ AITravelPlanner/
 - **AviationStack MCP cannot start:** Check that `uvx` is available on `PATH` and that the AviationStack key is valid.
 - **Weather data is unavailable:** Verify the OpenWeather key and the destination name sent to the server.
 - **"The AI service is busy" (HTTP 429):** Groq's free plan limits the tokens per minute. The app already retries; wait a minute and try again.
+- **"I can only help plan trips":** The input guard blocked the message. Rephrase it as a trip request. A message that is a bit unusual can be blocked by mistake.
+- **"I couldn't produce a safe travel plan":** The output guard withheld the answer. Try the request again or describe the trip differently.
 - **No flight prices returned:** AviationStack may provide flight information without fares, depending on the route and API plan.

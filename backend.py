@@ -1,9 +1,12 @@
 """Travel planning workflow.
 
-1. understand_request turns the message (and earlier messages in the same
+1. input_guard checks the user's message. A message that is not a safe trip
+   request is answered with a refusal and the workflow stops.
+2. understand_request turns the message (and earlier messages in the same
    conversation) into one complete trip request.
-2. Three agents (flights, hotels, weather) run in parallel.
-3. The itinerary agent combines their results and the final agent formats the answer.
+3. Three agents (flights, hotels, weather) run in parallel.
+4. The itinerary agent combines their results and the final agent formats the answer.
+5. output_guard checks the answer before it is returned and saved.
 """
 
 import asyncio
@@ -50,6 +53,17 @@ HISTORY_EXCHANGES = 2
 # Routes requested from AviationStack for one trip.
 ROUTES_LIMIT = 20
 IATA_CODE = re.compile(r"^[A-Z]{3}$")
+# Tags that wrap the text given to the guards, so the text cannot close them.
+GUARD_TAGS = re.compile(r"</?\s*(message|answer)\s*>", re.IGNORECASE)
+
+REFUSAL_MESSAGE = (
+    "I can only help plan trips. Describe the trip you want, "
+    "for example where you want to go and when."
+)
+UNSAFE_ANSWER_MESSAGE = (
+    "I couldn't produce a safe travel plan for this request. "
+    "Try describing the trip in a different way."
+)
 
 llm = ChatGroq(
     model="openai/gpt-oss-120b",
@@ -85,6 +99,7 @@ class TravelState(TypedDict):
     messages: Annotated[list[AnyMessage], operator.add]
     llm_calls: Annotated[int, _add_llm_calls]
     user_query: str
+    input_ok: bool
     trip_request: str
     destination: str
     origin_iata: str
@@ -93,6 +108,7 @@ class TravelState(TypedDict):
     hotel_results: str
     weather_results: str
     itinerary: str
+    answer: str
 
 
 # =========================
@@ -130,17 +146,99 @@ async def _ask_llm(system_prompt: str, user_prompt: str, max_tokens: int) -> AIM
 # =========================
 
 # =========================
+# Guard agents
+# =========================
+
+def _guard_passes(response: AIMessage, passing_verdict: str, stage: str) -> bool:
+    """True only if the guard's JSON answer has the passing verdict.
+
+    A missing, malformed or different answer counts as not passing, so a guard
+    that fails to answer never lets a message through.
+    """
+    match = re.search(r"\{.*\}", str(response.content), re.DOTALL)
+    try:
+        data = json.loads(match.group()) if match else None
+    except json.JSONDecodeError:
+        data = None
+
+    if not isinstance(data, dict):
+        logger.warning("The %s guard did not return a valid verdict; blocking.", stage)
+        return False
+
+    passed = str(data.get("verdict", "")).strip().lower() == passing_verdict
+    if not passed:
+        # The reason comes from the model; the user's text is never logged.
+        logger.warning("The %s guard blocked a request: %s", stage, _truncate(data.get("reason", ""), 100))
+    return passed
+
+
+async def input_guard(state: TravelState):
+    prompt = prompts.INPUT_GUARD_PROMPT.format(
+        # The last message is the one being checked now.
+        history=_format_history(state["messages"][:-1]) or "(none)",
+        message=GUARD_TAGS.sub("", _truncate(state["user_query"], 2000)),
+    )
+    response = await _ask_llm(prompts.GUARD_SYSTEM, prompt, max_tokens=500)
+
+    return {
+        "input_ok": _guard_passes(response, "ok", "input"),
+        "llm_calls": 1,
+    }
+
+
+async def refuse_agent(state: TravelState):
+    # Not named as a travel plan, so it does not become part of the history.
+    return {"messages": [AIMessage(content=REFUSAL_MESSAGE)]}
+
+
+def _route_after_input_guard(state: TravelState) -> str:
+    return "understand_request" if state["input_ok"] else "refuse_agent"
+
+
+async def output_guard(state: TravelState):
+    answer = state["answer"]
+    prompt = prompts.OUTPUT_GUARD_PROMPT.format(
+        # Long enough for any answer the final agent can write, so no part is unchecked.
+        answer=GUARD_TAGS.sub("", _truncate(answer, 8000)),
+    )
+    response = await _ask_llm(prompts.GUARD_SYSTEM, prompt, max_tokens=500)
+
+    if _guard_passes(response, "safe", "output"):
+        # Only an answer that passed is kept as conversation history.
+        return {
+            "messages": [AIMessage(content=answer, name=FINAL_ANSWER_NAME)],
+            "llm_calls": 1,
+        }
+
+    return {
+        "messages": [AIMessage(content=UNSAFE_ANSWER_MESSAGE)],
+        "answer": UNSAFE_ANSWER_MESSAGE,
+        # The rejected text may come from the intermediate results too.
+        "flight_results": "",
+        "hotel_results": "",
+        "weather_results": "",
+        "itinerary": "",
+        "llm_calls": 1,
+    }
+
+
+# =========================
 # Understand request
 # =========================
 
 def _format_history(messages: list[AnyMessage]) -> str:
     """Write the last exchanges of the conversation as text for the prompt."""
     lines = []
-    for message in messages:
-        if isinstance(message, HumanMessage):
+    for message, reply in zip(messages, messages[1:]):
+        # Only exchanges that got a travel plan count. Refused or blocked messages
+        # are left out, so they cannot influence later requests.
+        if (
+            isinstance(message, HumanMessage)
+            and isinstance(reply, AIMessage)
+            and reply.name == FINAL_ANSWER_NAME
+        ):
             lines.append(f"User: {_truncate(message.content, 300)}")
-        elif isinstance(message, AIMessage) and message.name == FINAL_ANSWER_NAME:
-            lines.append(f"Assistant: {_truncate(message.content, 500)}")
+            lines.append(f"Assistant: {_truncate(reply.content, 500)}")
     return "\n".join(lines[-2 * HISTORY_EXCHANGES:])
 
 
@@ -368,11 +466,8 @@ async def final_agent(state: TravelState):
 
     answer = response.content.strip() or state["itinerary"]
 
-    return {
-        # Only the user's messages and these answers are kept as conversation history.
-        "messages": [AIMessage(content=answer, name=FINAL_ANSWER_NAME)],
-        "llm_calls": 1,
-    }
+    # output_guard checks the answer and saves it as part of the conversation.
+    return {"answer": answer, "llm_calls": 1}
 
 
 # =========================
@@ -382,21 +477,29 @@ async def final_agent(state: TravelState):
 def _build_graph() -> StateGraph:
     builder = StateGraph(TravelState)
 
+    builder.add_node("input_guard", input_guard)
+    builder.add_node("refuse_agent", refuse_agent)
     builder.add_node("understand_request", understand_request)
     builder.add_node("flight_agent", flight_agent)
     builder.add_node("hotel_agent", hotel_agent)
     builder.add_node("weather_agent", weather_agent)
     builder.add_node("itinerary_agent", itinerary_agent)
     builder.add_node("final_agent", final_agent)
+    builder.add_node("output_guard", output_guard)
 
-    builder.add_edge(START, "understand_request")
+    builder.add_edge(START, "input_guard")
+    builder.add_conditional_edges(
+        "input_guard", _route_after_input_guard, ["understand_request", "refuse_agent"]
+    )
+    builder.add_edge("refuse_agent", END)
 
     for agent in ("flight_agent", "hotel_agent", "weather_agent"):
         builder.add_edge("understand_request", agent)
         builder.add_edge(agent, "itinerary_agent")
 
     builder.add_edge("itinerary_agent", "final_agent")
-    builder.add_edge("final_agent", END)
+    builder.add_edge("final_agent", "output_guard")
+    builder.add_edge("output_guard", END)
 
     return builder
 
@@ -466,6 +569,7 @@ async def run_travel_agent(user_input: str, thread_id: str | None = None):
         "messages": [HumanMessage(content=user_input)],
         "llm_calls": None,
         "user_query": user_input,
+        "input_ok": False,
         "trip_request": user_input,
         "destination": "",
         "origin_iata": "",
@@ -474,6 +578,7 @@ async def run_travel_agent(user_input: str, thread_id: str | None = None):
         "hotel_results": "",
         "weather_results": "",
         "itinerary": "",
+        "answer": "",
     }
     result = await travel_graph.ainvoke(
         initial_state,
